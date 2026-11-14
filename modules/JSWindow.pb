@@ -1771,7 +1771,7 @@ Module JSWindow
     Else
       fadeInTime = 0
     EndIf 
-    ; Two things below are worth knowing before reading the wall of string
+    ; Three things below are worth knowing before reading the wall of string
     ; concatenation:
     ;
     ; • window.pbjsContentReady() is the single entry point for "this page has
@@ -1785,12 +1785,21 @@ Module JSWindow
     ;   replayed into a live document (dev reload, web-mode re-attach). The page
     ;   is already up there, so deferral would only strand the handshake until
     ;   that fallback timer — it reports ready immediately instead.
+    ; • pbjsUpdateScale sizes <html> through its INLINE style, and <body> is
+    ;   100% of it. It used to set two custom properties on <html>
+    ;   (--container-width/-height) that an `html, body` rule read with var().
+    ;   Custom properties inherit, so each change re-resolved the style of
+    ;   every element in the document — once per step of a window resize,
+    ;   which in Vynce was 26 ms of a ~80 ms frame with one agent tab open.
+    ;   width/height are not inherited: only <html> is restyled, and layout
+    ;   carries the size to the rest.
     *JSWindow\StartupJS = ""+
                           "if(!window.__pbjsAdded){" +
                           "" + 
                           " window.pbjsUpdateScale =  function(width, height) {" +
-                          "   document.documentElement.style.setProperty('--container-width', width + 'px');" +
-                          "   document.documentElement.style.setProperty('--container-height', height + 'px')" +
+                          "   var s = document.documentElement.style;" +
+                          "   s.width = s.maxWidth = width + 'px';" +
+                          "   s.height = s.maxHeight = height + 'px';" +
                           " };"+
                           ""+    
                           " window.pbjs = (window.pbjs || {});" +
@@ -1825,12 +1834,15 @@ Module JSWindow
                           " style.id='pbjs-dynamic-style';" + 
                           "" + 
                           " style.textContent='html, body {" + 
-                          "   width: var(--container-width);" + 
-                          "   height: var(--container-height);" + 
                           "   min-width: 0!important;" + 
                           "   min-height: 0!important;" + 
-                          "   max-width: var(--container-width);" + 
-                          "   max-height: var(--container-height);" + 
+                          " }" +
+                          "" +
+                          " body {" +
+                          "   width: 100%;" +
+                          "   height: 100%;" +
+                          "   max-width: 100%;" +
+                          "   max-height: 100%;" +
                           " }" +
                           "" +
                           " html {" +
