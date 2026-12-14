@@ -77,11 +77,9 @@ Module DndService
     PayloadJson.s      ; pre-stringified by the JS wrapper; embedded verbatim
     BadgeIcon.s
     BadgeLabel.s
-    ; The dragged item's own metrics, in CSS px (0 = the badge's default), so
-    ; the badge's text and icon are the size the page draws them at.
-    BadgeFontSize.d
-    BadgeFontWeight.i
-    BadgeIconSize.d
+    ; The dragged item's own look (sizes in CSS px, colours "#rrggbbaa"; 0 or
+    ; "" = the badge's default), so the badge looks like the item in the page.
+    BadgeLook.DragBadge::Appearance
     BadgeDirty.i
     Over.i
     TargetWindow.s
@@ -171,21 +169,41 @@ Module DndService
     ProcedureReturn #False
   EndProcedure
 
-  ; Reads a badge spec object ({icon, label, fontSize, fontWeight, iconSize};
-  ; every member optional) into the session. Only members present change.
+  Procedure.d SpecNumber(b, name.s, current.d)
+    Protected m = GetJSONMember(b, name)
+    If m And JSONType(m) = #PB_JSON_Number : ProcedureReturn GetJSONDouble(m) : EndIf
+    ProcedureReturn current
+  EndProcedure
+
+  Procedure.s SpecString(b, name.s, current.s)
+    Protected m = GetJSONMember(b, name)
+    If m And JSONType(m) = #PB_JSON_String : ProcedureReturn GetJSONString(m) : EndIf
+    ProcedureReturn current
+  EndProcedure
+
+  ; Reads a badge spec object into the session: icon, label, and the dragged
+  ; item's look (fontSize, fontWeight, iconSize, height, width, paddingX,
+  ; radius, background, selectedBackground, color, hintColor, borderColor —
+  ; pbjsClient's DragBadgeSpec). Every member optional; only those present
+  ; change.
   Procedure ReadBadgeSpec(b)
     If b = 0 Or JSONType(b) <> #PB_JSON_Object : ProcedureReturn : EndIf
-    Protected m
-    m = GetJSONMember(b, "icon")
-    If m And JSONType(m) = #PB_JSON_String : S\BadgeIcon = GetJSONString(m) : EndIf
-    m = GetJSONMember(b, "label")
-    If m And JSONType(m) = #PB_JSON_String : S\BadgeLabel = GetJSONString(m) : EndIf
-    m = GetJSONMember(b, "fontSize")
-    If m And JSONType(m) = #PB_JSON_Number : S\BadgeFontSize = GetJSONDouble(m) : EndIf
-    m = GetJSONMember(b, "fontWeight")
-    If m And JSONType(m) = #PB_JSON_Number : S\BadgeFontWeight = GetJSONInteger(m) : EndIf
-    m = GetJSONMember(b, "iconSize")
-    If m And JSONType(m) = #PB_JSON_Number : S\BadgeIconSize = GetJSONDouble(m) : EndIf
+    S\BadgeIcon = SpecString(b, "icon", S\BadgeIcon)
+    S\BadgeLabel = SpecString(b, "label", S\BadgeLabel)
+    With S\BadgeLook
+      \fontSize = SpecNumber(b, "fontSize", \fontSize)
+      \fontWeight = SpecNumber(b, "fontWeight", \fontWeight)
+      \iconSize = SpecNumber(b, "iconSize", \iconSize)
+      \height = SpecNumber(b, "height", \height)
+      \width = SpecNumber(b, "width", \width)
+      \paddingX = SpecNumber(b, "paddingX", \paddingX)
+      \radius = SpecNumber(b, "radius", \radius)
+      \background = SpecString(b, "background", \background)
+      \selectedBackground = SpecString(b, "selectedBackground", \selectedBackground)
+      \color = SpecString(b, "color", \color)
+      \hintColor = SpecString(b, "hintColor", \hintColor)
+      \borderColor = SpecString(b, "borderColor", \borderColor)
+    EndWith
   EndProcedure
 
   ; Reset the session slot to idle. State-only — badge/visual cleanup is the
@@ -194,7 +212,7 @@ Module DndService
     S\State = #S_Idle
     S\Id = "" : S\Source = "" : S\Type = "" : S\PayloadJson = ""
     S\BadgeIcon = "" : S\BadgeLabel = "" : S\BadgeDirty = #False
-    S\BadgeFontSize = 0 : S\BadgeFontWeight = 0 : S\BadgeIconSize = 0
+    ClearStructure(@S\BadgeLook, DragBadge::Appearance)
     S\Over = #Over_None : S\TargetWindow = "" : S\ZoneActive = #False
     S\ButtonUpTicks = 0 : S\DropTicks = 0
     S\DropRequested = #False : S\DropRequestId = 0 : S\CancelRequested = #False
@@ -367,7 +385,7 @@ Module DndService
         style = DragBadge::#Style_Move
       EndIf
       If Not DragBadge::IsVisible() Or style <> S\LastStyle Or S\BadgeDirty
-        DragBadge::SetMetrics(S\BadgeFontSize, S\BadgeFontWeight, S\BadgeIconSize)
+        DragBadge::SetAppearance(@S\BadgeLook)
         DragBadge::Show(S\BadgeIcon, S\BadgeLabel, style, mx, my)
         S\LastStyle = style
         S\BadgeDirty = #False
@@ -703,7 +721,7 @@ Module DndService
     S\Type = type
     S\PayloadJson = payloadJson
     S\BadgeIcon = "terminal" : S\BadgeLabel = ""
-    S\BadgeFontSize = 0 : S\BadgeFontWeight = 0 : S\BadgeIconSize = 0
+    ClearStructure(@S\BadgeLook, DragBadge::Appearance)
     If JSONType(v) = #PB_JSON_Object
       ReadBadgeSpec(GetJSONMember(v, "badge"))
     EndIf

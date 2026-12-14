@@ -2,33 +2,40 @@
 ;- DRAG BADGE — floating cursor chip for cross-window drag sessions
 ; =============================================================================
 ; A single reusable borderless, topmost, click-through window that follows the
-; OS cursor during a DnD session (see DndService.pb): rounded chip, terminal
-; glyph, one-line label, optional hint text per style. It is the ONLY drag
+; OS cursor during a DnD session (see DndService.pb). It is the ONLY drag
 ; image of a torn tab — shown over the source window, other windows and the
 ; desktop alike — so the drag looks the same everywhere (no hand-over between
 ; an in-page chip and a native one).
 ;
-; Styles — what the badge promises will happen on release:
+; Look: the badge looks like the dragged item does in the page. The source
+; measures its own DOM and sends, in the badge spec, the item's box (height,
+; width, horizontal padding, corner radius), its colours (the surface under
+; it, the selected tint, text/icon colour, hint colour, border) and its label
+; font and icon size — CSS px and "#rrggbbaa" colours. SetAppearance() takes
+; them, in the host's logical units (CSS px = points on macOS, DIPs on a
+; DPI-aware Windows host); whatever is missing keeps a default (a dark chip).
+; Drawn: a rounded box in the surface colour with a 1px border, the selected
+; tint as an inset pill (the page tab's own pill: 2px in from the sides, 4px
+; from top and bottom), lucide's `square-terminal` glyph (the icon the page's
+; tab shows, from its own 24×24 geometry, stroke 2), the label, and the hint.
+; The page tab's bottom border and selection marker are not drawn.
+;
+; Styles — what the badge promises will happen on release (only the hint):
 ;   #Style_NewWindow — anywhere but a drop zone (the desktop, a foreign app,
 ;                      the source window, another window outside its zone):
-;                      release opens a new window there
-;   #Style_Move      — over an accepting drop zone: release moves the tab there
-;
-; Size: the badge draws its text and icon at the size the PAGE draws the
-; dragged item at. The source measures its own DOM (label font size and
-; weight, icon size, in CSS px) and sends them in the badge spec; SetMetrics()
-; takes them, in the host's logical units (CSS px = points on macOS, DIPs on a
-; DPI-aware Windows host). The glyph is lucide's `square-terminal` — the icon
-; the page's tab shows — drawn from its own 24×24 geometry, stroke 2.
+;                      release opens a new window there; hint "New Window"
+;   #Style_Move      — over an accepting drop zone: release moves the tab
+;                      there; no hint
 ;
 ; Rendering, per platform — each one sharp at every display scale:
 ;   macOS   — no bitmap at all: a transparent NSWindow holding a layer-backed
 ;             view (CALayer corner radius + border, so the rounded corners are
-;             antialiased against whatever is underneath), NSTextFields in the
-;             system font (the page's `system-ui`) and the glyph as a
-;             CAShapeLayer path. AppKit renders the view and its text at the
-;             backing scale of the screen the badge is on; the shape layer's
-;             contentsScale follows that scale (checked on every move).
+;             antialiased against whatever is underneath; the pill a CALayer
+;             too), NSTextFields in the system font (the page's `system-ui`)
+;             and the glyph as a CAShapeLayer path. AppKit renders the view
+;             and its text at the backing scale of the screen the badge is on;
+;             the shape layer's contentsScale follows that scale (checked on
+;             every move).
 ;   Windows — a per-pixel-alpha layered window (UpdateLayeredWindow): the chip
 ;             is drawn with VectorDrawing into a 32-bit image at the physical
 ;             pixel size (logical size × DesktopResolutionX()), premultiplied,
@@ -52,13 +59,28 @@ DeclareModule DragBadge
     #Style_Move
   EndEnumeration
 
+  ; The dragged item's look (see the header). Sizes in logical units, colours
+  ; "#rrggbb" or "#rrggbbaa"; 0 / "" = the default for that one.
+  Structure Appearance
+    fontSize.d
+    fontWeight.i         ; CSS weight, 100–900
+    iconSize.d
+    height.d
+    width.d              ; the item's own width; the badge grows past it only for the hint
+    paddingX.d
+    radius.d
+    background.s
+    selectedBackground.s ; "" = not selected (no pill)
+    color.s              ; label and icon
+    hintColor.s
+    borderColor.s
+  EndStructure
+
   Declare Init()
   Declare.i GetWindow()          ; PB window number, 0 when Init failed/not run
   Declare.i CocoaWindowNumber()  ; NSWindow windowNumber (macOS), else 0
-  ; The dragged item's label font size, CSS font weight (100–900) and icon
-  ; size, in logical units; 0 (or less) keeps that one's default (12, 500, 16).
   ; Takes effect at the next Show().
-  Declare SetMetrics(fontSize.d, fontWeight.i, iconSize.d)
+  Declare SetAppearance(*a.Appearance)
   Declare Show(icon.s, label.s, style.i, x.i, y.i)  ; x/y: cursor in PB desktop coords
   Declare Move(x.i, y.i)
   Declare Hide()
@@ -72,86 +94,129 @@ Module DragBadge
   Global CurStyle.i = -1
   Global CurW.i = 0, CurH.i = 0
 
-  ; Metrics (logical units) — the page's tab: text-xs (12px) medium, 16px icon.
-  #DefFontSize = 12.0
-  #DefFontWeight = 500
-  #DefIconSize = 16.0
-  Global FontSize.d = #DefFontSize
-  Global FontWeight.i = #DefFontWeight
-  Global GlyphSize.d = #DefIconSize
-  Global MetricsDirty.i = #True
+  ; The resolved look, every field filled (defaults applied).
+  Structure Look
+    fontSize.d : fontWeight.i : glyph.d
+    height.i : width.i : padX.d : radius.d
+    bg.l : pill.l : hasPill.i : fg.l : hintCol.l : border.l
+  EndStructure
+  Global L.Look
+  Global LookKey.s = "-"       ; the last SetAppearance input, to skip no-op redraws
+  Global LookDirty.i = #True
 
-  #MinBadgeH = 30
-  #Radius = 7
   ; Offset from the cursor hotspot so the chip never sits under the pointer tip.
   #OffsetX = 16
   #OffsetY = 20
-  #MaxLabelWidth = 150
-  ; Layout: [pad][glyph][gap][label][gap][hint][pad]; the glyph gap is the
-  ; page tab's (`mr-2`, 8px).
-  #PadL = 9
-  #GlyphGap = 8
+  #DefMaxLabelWidth = 150
+  #GlyphGap = 8          ; the page tab's icon gap (`mr-2`)
   #HintGap = 8
-  #PadR = 10
   #MinWidth = 44
+  #PillInsetX = 2        ; the page tab's pill: 2px in from the sides…
+  #PillInsetY = 4        ; …and 4px from the top and bottom
 
-  ; The colours of one style (RGBA, alpha included).
-  Structure StyleColors
-    hint.s
-    bg.l : ring.l : fg.l : icon.l : hintCol.l
-  EndStructure
-
-  Procedure StyleOf(style.i, *c.StyleColors)
-    Select style
-      Case #Style_Move
-        ; Over a drop zone: the zone's own gap marks the slot; no hint.
-        *c\hint    = ""
-        *c\bg      = RGBA(24, 26, 32, 242)
-        *c\ring    = RGBA(59, 130, 246, 255)
-        *c\fg      = RGBA(229, 231, 235, 255)
-        *c\icon    = RGBA(147, 197, 253, 255)
-        *c\hintCol = RGBA(107, 114, 128, 255)
-      Default ; #Style_NewWindow
-        *c\hint    = "New Window"
-        *c\bg      = RGBA(24, 26, 32, 242)
-        *c\ring    = RGBA(59, 130, 246, 255)
-        *c\fg      = RGBA(229, 231, 235, 255)
-        *c\icon    = RGBA(147, 197, 253, 255)
-        *c\hintCol = RGBA(107, 114, 128, 255)
-    EndSelect
+  ; "#rrggbb" / "#rrggbbaa" → RGBA; `fallback` when empty or malformed.
+  Procedure.l ParseHexColor(hex.s, fallback.l)
+    hex = Trim(hex)
+    If Left(hex, 1) <> "#" : ProcedureReturn fallback : EndIf
+    hex = Mid(hex, 2)
+    If Len(hex) <> 6 And Len(hex) <> 8 : ProcedureReturn fallback : EndIf
+    Protected i.i, c.s = UCase(hex)
+    For i = 1 To Len(c)
+      If Not FindString("0123456789ABCDEF", Mid(c, i, 1)) : ProcedureReturn fallback : EndIf
+    Next
+    Protected r.i = Val("$" + Mid(c, 1, 2)), g.i = Val("$" + Mid(c, 3, 2)), b.i = Val("$" + Mid(c, 5, 2))
+    Protected a.i = 255
+    If Len(c) = 8 : a = Val("$" + Mid(c, 7, 2)) : EndIf
+    ProcedureReturn RGBA(r, g, b, a)
   EndProcedure
 
-  Procedure SetMetrics(fontSize.d, fontWeight.i, iconSize.d)
-    If fontSize <= 0 : fontSize = #DefFontSize : EndIf
-    If fontWeight <= 0 : fontWeight = #DefFontWeight : EndIf
-    If iconSize <= 0 : iconSize = #DefIconSize : EndIf
-    ; Sane bounds: a bad measurement must not make a giant or invisible chip.
-    If fontSize < 8 : fontSize = 8 : ElseIf fontSize > 32 : fontSize = 32 : EndIf
-    If iconSize < 8 : iconSize = 8 : ElseIf iconSize > 48 : iconSize = 48 : EndIf
-    If fontWeight < 100 : fontWeight = 100 : ElseIf fontWeight > 900 : fontWeight = 900 : EndIf
-    If fontSize <> FontSize Or fontWeight <> FontWeight Or iconSize <> GlyphSize
-      FontSize = fontSize : FontWeight = fontWeight : GlyphSize = iconSize
-      MetricsDirty = #True
+  Procedure.d Clamp(v.d, lo.d, hi.d)
+    If v < lo : ProcedureReturn lo : EndIf
+    If v > hi : ProcedureReturn hi : EndIf
+    ProcedureReturn v
+  EndProcedure
+
+  Procedure ResolveLook(*a.Appearance)
+    ; Defaults: the dark chip the badge had before it was told any look.
+    L\fontSize = 12 : L\fontWeight = 500 : L\glyph = 16
+    L\height = 30 : L\width = 0 : L\padX = 9 : L\radius = 7
+    L\bg = RGBA(24, 26, 32, 242) : L\fg = RGBA(229, 231, 235, 255)
+    L\hintCol = RGBA(107, 114, 128, 255) : L\border = RGBA(59, 130, 246, 255)
+    L\pill = 0 : L\hasPill = #False
+    If *a
+      If *a\fontSize > 0 : L\fontSize = Clamp(*a\fontSize, 8, 32) : EndIf
+      If *a\fontWeight > 0 : L\fontWeight = Clamp(*a\fontWeight, 100, 900) : EndIf
+      If *a\iconSize > 0 : L\glyph = Clamp(*a\iconSize, 8, 48) : EndIf
+      If *a\height > 0 : L\height = Round(Clamp(*a\height, 20, 80), #PB_Round_Nearest) : EndIf
+      If *a\width > 0 : L\width = Round(Clamp(*a\width, 40, 600), #PB_Round_Nearest) : EndIf
+      If *a\paddingX >= 0 And *a\paddingX <= 40 And (*a\paddingX > 0 Or *a\width > 0)
+        L\padX = *a\paddingX
+      EndIf
+      If *a\radius > 0 : L\radius = Clamp(*a\radius, 0, 20) : EndIf
+      L\bg = ParseHexColor(*a\background, L\bg)
+      L\fg = ParseHexColor(*a\color, L\fg)
+      L\hintCol = ParseHexColor(*a\hintColor, L\hintCol)
+      L\border = ParseHexColor(*a\borderColor, L\border)
+      If *a\selectedBackground <> ""
+        L\pill = ParseHexColor(*a\selectedBackground, 0)
+        L\hasPill = Bool(Alpha(L\pill) > 0)
+      EndIf
     EndIf
+    ; The chip must hold the glyph and the text.
+    Protected minH.i = Round(L\glyph, #PB_Round_Up) + 8
+    If Round(L\fontSize * 2, #PB_Round_Up) > minH : minH = Round(L\fontSize * 2, #PB_Round_Up) : EndIf
+    If L\height < minH : L\height = minH : EndIf
   EndProcedure
 
-  ; Chip height: the default 30, or taller for a big icon or font.
-  Procedure.i BadgeHeight()
-    Protected h.i = Round(GlyphSize, #PB_Round_Up) + 14
-    If Round(FontSize * 2.5, #PB_Round_Up) > h : h = Round(FontSize * 2.5, #PB_Round_Up) : EndIf
-    If h < #MinBadgeH : h = #MinBadgeH : EndIf
-    ProcedureReturn h
+  Procedure SetAppearance(*a.Appearance)
+    Protected key.s = ""
+    If *a
+      key = StrD(*a\fontSize) + "|" + Str(*a\fontWeight) + "|" + StrD(*a\iconSize) + "|" +
+            StrD(*a\height) + "|" + StrD(*a\width) + "|" + StrD(*a\paddingX) + "|" + StrD(*a\radius) + "|" +
+            *a\background + "|" + *a\selectedBackground + "|" + *a\color + "|" + *a\hintColor + "|" + *a\borderColor
+    EndIf
+    If key <> LookKey
+      LookKey = key
+      ResolveLook(*a)
+      LookDirty = #True
+    EndIf
   EndProcedure
 
   ; The hint ("New Window") is one px smaller than the label, as the page's
   ; torn chip drew it (11px beside a 12px label).
   Procedure.d HintFontSize()
-    ProcedureReturn FontSize - 1
+    ProcedureReturn L\fontSize - 1
+  EndProcedure
+
+  Procedure.s HintOf(style.i)
+    If style = #Style_Move : ProcedureReturn "" : EndIf
+    ProcedureReturn "New Window"
+  EndProcedure
+
+  ; Room for the label: the item's own label area when its width is known,
+  ; else a fixed cap.
+  Procedure.i LabelMax()
+    If L\width > 0
+      Protected room.i = L\width - 2 * L\padX - Round(L\glyph, #PB_Round_Up) - #GlyphGap
+      If room < 24 : room = 24 : EndIf
+      ProcedureReturn room
+    EndIf
+    ProcedureReturn #DefMaxLabelWidth
+  EndProcedure
+
+  ; Badge width: the item's own width, wider only when label + hint need it.
+  Procedure.i BadgeWidth(labelW.d, hintW.d)
+    Protected w.i = Round(2 * L\padX, #PB_Round_Up) + Round(L\glyph, #PB_Round_Up) + #GlyphGap
+    If labelW > 0 : w + Round(labelW, #PB_Round_Up) : EndIf
+    If hintW > 0 : w + #HintGap + Round(hintW, #PB_Round_Up) : EndIf
+    If w < L\width : w = L\width : EndIf
+    If w < #MinWidth : w = #MinWidth : EndIf
+    ProcedureReturn w
   EndProcedure
 
   CompilerIf #PB_Compiler_OS = #PB_OS_MacOS
     ; ---------------------------------------------------------------- macOS --
-    Global ChipView.i = 0, GlyphLayer.i = 0, LabelField.i = 0, HintField.i = 0
+    Global ChipView.i = 0, PillLayer.i = 0, GlyphLayer.i = 0, LabelField.i = 0, HintField.i = 0
     Global CurScale.d = 0
 
     #NSLineBreakByTruncatingTail = 4
@@ -170,6 +235,10 @@ Module DragBadge
       Protected b.d = Blue(rgba) / 255.0, a.d = Alpha(rgba) / 255.0
       ProcedureReturn CocoaMessage(0, 0, "NSColor colorWithSRGBRed:@", @r,
                                          "green:@", @g, "blue:@", @b, "alpha:@", @a)
+    EndProcedure
+
+    Procedure.i CGColorOf(rgba.l)
+      ProcedureReturn CocoaMessage(0, NSColorOf(rgba), "CGColor")
     EndProcedure
 
     ; CSS font-weight → NSFontWeight (AppKit's -1…1 scale).
@@ -241,11 +310,11 @@ Module DragBadge
     ; lucide `square-terminal` (24×24): rect 3,3 18×18 r2; chevron 7,11 → 9,9
     ; → 7,7; underscore 11,13 → 15,13. Flipped into the layer's y-up space.
     Procedure UpdateGlyphPath()
-      Protected k.d = GlyphSize / 24.0, s.d = GlyphSize
+      Protected k.d = L\glyph / 24.0, s.d = L\glyph
       Protected path = CGPathCreateMutable()
       If Not path : ProcedureReturn : EndIf
       Protected x0.d = 3 * k, y0.d = 3 * k, x1.d = 21 * k, y1.d = 21 * k, r.d = 2 * k
-      ; Rounded rect (symmetric, so y-flip is a no-op for it).
+      ; Rounded rect (symmetric, so the y-flip is a no-op for it).
       CGPathMoveToPoint(path, 0, x0 + r, y0)
       CGPathAddArcToPoint(path, 0, x1, y0, x1, y1, r)
       CGPathAddArcToPoint(path, 0, x1, y1, x0, y1, r)
@@ -287,29 +356,33 @@ Module DragBadge
 
       Protected content.i = CocoaMessage(0, nsWin, "contentView")
       Protected r.NSRect
-      r\size\width = 220 : r\size\height = #MinBadgeH
+      r\size\width = 220 : r\size\height = 30
       ChipView = CocoaMessage(0, CocoaMessage(0, 0, "NSView alloc"), "initWithFrame:@", @r)
       If Not ChipView : ProcedureReturn : EndIf
       CocoaMessage(0, ChipView, "setWantsLayer:", #YES)
       Protected layer.i = CocoaMessage(0, ChipView, "layer")
       If layer
-        Protected radius.d = #Radius, border.d = 1.0
-        CocoaMessage(0, layer, "setCornerRadius:@", @radius)
+        Protected border.d = 1.0
         CocoaMessage(0, layer, "setBorderWidth:@", @border)
         CocoaMessage(0, layer, "setMasksToBounds:", #YES)
       EndIf
       CocoaMessage(0, content, "addSubview:", ChipView)
 
-      ; The glyph: a stroked path, no fill, round caps and joins (lucide's).
-      GlyphLayer = CocoaMessage(0, 0, "CAShapeLayer layer")
-      If GlyphLayer And layer
-        Protected round.s = "round"
-        CocoaMessage(0, GlyphLayer, "setFillColor:", 0)
-        CocoaMessage(0, GlyphLayer, "setLineCap:$", @round)
-        CocoaMessage(0, GlyphLayer, "setLineJoin:$", @round)
-        CocoaMessage(0, layer, "addSublayer:", GlyphLayer)
-      Else
-        GlyphLayer = 0
+      If layer
+        ; The selected tint: a pill under everything else.
+        PillLayer = CocoaMessage(0, 0, "CALayer layer")
+        If PillLayer
+          CocoaMessage(0, layer, "insertSublayer:", PillLayer, "atIndex:", 0)
+        EndIf
+        ; The glyph: a stroked path, no fill, round caps and joins (lucide's).
+        GlyphLayer = CocoaMessage(0, 0, "CAShapeLayer layer")
+        If GlyphLayer
+          Protected round.s = "round"
+          CocoaMessage(0, GlyphLayer, "setFillColor:", 0)
+          CocoaMessage(0, GlyphLayer, "setLineCap:$", @round)
+          CocoaMessage(0, GlyphLayer, "setLineJoin:$", @round)
+          CocoaMessage(0, layer, "addSublayer:", GlyphLayer)
+        EndIf
       EndIf
 
       LabelField = MakeLabel()
@@ -318,71 +391,78 @@ Module DragBadge
 
     Procedure Draw()
       If Not ChipView : ProcedureReturn : EndIf
-      Protected c.StyleColors
-      StyleOf(CurStyle, @c)
-      Protected h.i = BadgeHeight()
+      Protected hint.s = HintOf(CurStyle)
+      Protected h.i = L\height
 
-      If MetricsDirty
-        If LabelField : SetSystemFont(LabelField, FontSize, FontWeight) : EndIf
+      If LookDirty
+        If LabelField : SetSystemFont(LabelField, L\fontSize, L\fontWeight) : EndIf
         If HintField : SetSystemFont(HintField, HintFontSize(), 400) : EndIf
         If GlyphLayer : UpdateGlyphPath() : EndIf
-        MetricsDirty = #False
+        LookDirty = #False
       EndIf
 
       Protected labelW.i = 0, hintW.i = 0
       If LabelField
         labelW = FittingWidth(LabelField, CurLabel)
-        If labelW > #MaxLabelWidth : labelW = #MaxLabelWidth : EndIf
+        If labelW > LabelMax() : labelW = LabelMax() : EndIf
         If CurLabel = "" : labelW = 0 : EndIf
-        CocoaMessage(0, LabelField, "setTextColor:", NSColorOf(c\fg))
+        CocoaMessage(0, LabelField, "setTextColor:", NSColorOf(L\fg))
       EndIf
       If HintField
-        If c\hint <> "" : hintW = FittingWidth(HintField, c\hint) : EndIf
-        CocoaMessage(0, HintField, "setHidden:", Bool(c\hint = ""))
-        CocoaMessage(0, HintField, "setTextColor:", NSColorOf(c\hintCol))
+        If hint <> "" : hintW = FittingWidth(HintField, hint) : EndIf
+        CocoaMessage(0, HintField, "setHidden:", Bool(hint = ""))
+        CocoaMessage(0, HintField, "setTextColor:", NSColorOf(L\hintCol))
       EndIf
 
-      Protected gs.i = Round(GlyphSize, #PB_Round_Up)
-      Protected w.i = #PadL + gs + #GlyphGap
-      If labelW > 0 : w + labelW : EndIf
-      If hintW > 0 : w + #HintGap + hintW : EndIf
-      w + #PadR
-      If w < #MinWidth : w = #MinWidth : EndIf
-
+      Protected w.i = BadgeWidth(labelW, hintW)
       If w <> CurW Or h <> CurH
         CurW = w : CurH = h
         ResizeWindow(BadgeWindow, #PB_Ignore, #PB_Ignore, w, h)
       EndIf
       SetFrame(ChipView, 0, 0, w, h)
 
+      ; No implicit animation of any layer change (CATransaction).
+      CocoaMessage(0, 0, "CATransaction begin")
+      CocoaMessage(0, 0, "CATransaction setDisableActions:", #YES)
       Protected layer.i = CocoaMessage(0, ChipView, "layer")
       If layer
-        CocoaMessage(0, layer, "setBackgroundColor:", CocoaMessage(0, NSColorOf(c\bg), "CGColor"))
-        CocoaMessage(0, layer, "setBorderColor:", CocoaMessage(0, NSColorOf(c\ring), "CGColor"))
+        Protected radius.d = L\radius
+        CocoaMessage(0, layer, "setCornerRadius:@", @radius)
+        CocoaMessage(0, layer, "setBackgroundColor:", CGColorOf(L\bg))
+        CocoaMessage(0, layer, "setBorderColor:", CGColorOf(L\border))
       EndIf
-
-      ; Whole points only: text and glyph land on the pixel grid at 1x and 2x.
+      If PillLayer
+        CocoaMessage(0, PillLayer, "setHidden:", Bool(Not L\hasPill))
+        If L\hasPill
+          Protected pr.NSRect
+          pr\origin\x = #PillInsetX : pr\origin\y = #PillInsetY
+          pr\size\width = w - 2 * #PillInsetX : pr\size\height = h - 2 * #PillInsetY
+          CocoaMessage(0, PillLayer, "setFrame:@", @pr)
+          CocoaMessage(0, PillLayer, "setCornerRadius:@", @radius)
+          CocoaMessage(0, PillLayer, "setBackgroundColor:", CGColorOf(L\pill))
+        EndIf
+      EndIf
+      Protected gs.i = Round(L\glyph, #PB_Round_Up)
+      Protected px.i = Round(L\padX, #PB_Round_Nearest)
       If GlyphLayer
         Protected gr.NSRect
-        gr\origin\x = #PadL : gr\origin\y = (h - gs) / 2
-        gr\size\width = GlyphSize : gr\size\height = GlyphSize
-        ; No implicit animation of the frame/colour change (CATransaction).
-        CocoaMessage(0, 0, "CATransaction begin")
-        CocoaMessage(0, 0, "CATransaction setDisableActions:", #YES)
+        gr\origin\x = px : gr\origin\y = (h - gs) / 2
+        gr\size\width = L\glyph : gr\size\height = L\glyph
         CocoaMessage(0, GlyphLayer, "setFrame:@", @gr)
-        CocoaMessage(0, GlyphLayer, "setStrokeColor:", CocoaMessage(0, NSColorOf(c\icon), "CGColor"))
-        CocoaMessage(0, 0, "CATransaction commit")
-        SyncScale()
+        CocoaMessage(0, GlyphLayer, "setStrokeColor:", CGColorOf(L\fg))
       EndIf
-      Protected tx.i = #PadL + gs + #GlyphGap
+      CocoaMessage(0, 0, "CATransaction commit")
+      SyncScale()
+
+      ; Whole points only: text lands on the pixel grid at 1x and 2x.
       If LabelField
         Protected lh.i = FittingHeight(LabelField)
-        SetFrame(LabelField, tx, (h - lh) / 2, labelW, lh)
-        If labelW > 0 : tx + labelW + #HintGap : EndIf
+        SetFrame(LabelField, px + gs + #GlyphGap, (h - lh) / 2, labelW, lh)
       EndIf
       If HintField And hintW > 0
+        ; Right-aligned in the badge, as the page's torn chip had it.
         Protected hh.i = FittingHeight(HintField)
-        SetFrame(HintField, tx, (h - hh) / 2, hintW, hh)
+        SetFrame(HintField, w - px - hintW, (h - hh) / 2, hintW, hh)
       EndIf
 
       CocoaMessage(0, WindowID(BadgeWindow), "invalidateShadow")
@@ -397,7 +477,7 @@ Module DragBadge
 
     ; The font for the current weight (PureBasic fonts are regular or bold).
     Procedure EnsureFont()
-      Protected bold.i = Bool(FontWeight >= 600)
+      Protected bold.i = Bool(L\fontWeight >= 600)
       If BadgeFont And bold = BadgeFontBold : ProcedureReturn : EndIf
       If BadgeFont : FreeFont(BadgeFont) : BadgeFont = 0 : EndIf
       Protected flags.i = 0
@@ -440,26 +520,26 @@ Module DragBadge
       StrokePath(2 * k, #PB_Path_RoundEnd)
     EndProcedure
 
-    ; Fits the label into #MaxLabelWidth (an ellipsis when cut). Needs a
-    ; vector drawing in progress with the badge font set.
-    Procedure.s FitLabel(label.s, *w.Double)
+    ; Fits the label into `maxW` (an ellipsis when cut). Needs a vector
+    ; drawing in progress with the badge font set.
+    Procedure.s FitLabel(label.s, maxW.d, *w.Double)
       Protected text.s = label
       *w\d = 0
       If text = "" : ProcedureReturn "" : EndIf
       *w\d = VectorTextWidth(text)
-      If *w\d <= #MaxLabelWidth : ProcedureReturn text : EndIf
+      If *w\d <= maxW : ProcedureReturn text : EndIf
       While Len(text) > 1
         text = Left(text, Len(text) - 1)
         *w\d = VectorTextWidth(text + Chr($2026))
-        If *w\d <= #MaxLabelWidth : Break : EndIf
+        If *w\d <= maxW : Break : EndIf
       Wend
       ProcedureReturn text + Chr($2026)
     EndProcedure
 
     ; Label and hint widths for the current text, in logical units.
     Procedure MeasureText(*labelW.Double, *hintW.Double, *labelText.String, hint.s)
-      If BadgeFont : VectorFont(FontID(BadgeFont), FontSize) : EndIf
-      *labelText\s = FitLabel(CurLabel, *labelW)
+      If BadgeFont : VectorFont(FontID(BadgeFont), L\fontSize) : EndIf
+      *labelText\s = FitLabel(CurLabel, LabelMax(), *labelW)
       *hintW\d = 0
       If hint <> ""
         If BadgeFont : VectorFont(FontID(BadgeFont), HintFontSize()) : EndIf
@@ -470,41 +550,36 @@ Module DragBadge
     ; The chip in LOGICAL units; the caller has scaled the coordinates to the
     ; output's real pixels, so every edge and glyph is rasterised at full
     ; resolution. `rounded` = #False draws a plain rectangle.
-    Procedure DrawChip(w.d, h.d, labelText.s, labelW.d, hintW.d, *c.StyleColors, rounded.i)
+    Procedure DrawChip(w.d, h.d, labelText.s, labelW.d, hint.s, hintW.d, rounded.i)
       Protected r.d = 0
-      If rounded : r = #Radius : EndIf
+      If rounded : r = L\radius : EndIf
       RoundRectPath(0.5, 0.5, w - 1, h - 1, r)
-      VectorSourceColor(*c\bg)
+      VectorSourceColor(L\bg)
       FillPath(#PB_Path_Preserve)
-      VectorSourceColor(*c\ring)
+      VectorSourceColor(L\border)
       StrokePath(1)
+      If L\hasPill
+        RoundRectPath(#PillInsetX, #PillInsetY, w - 2 * #PillInsetX, h - 2 * #PillInsetY, L\radius)
+        VectorSourceColor(L\pill)
+        FillPath()
+      EndIf
 
-      Protected gs.d = Round(GlyphSize, #PB_Round_Up)
-      DrawTerminalGlyph(#PadL, (h - gs) / 2, GlyphSize, *c\icon)
+      Protected gs.d = Round(L\glyph, #PB_Round_Up)
+      Protected px.d = Round(L\padX, #PB_Round_Nearest)
+      DrawTerminalGlyph(px, (h - gs) / 2, L\glyph, L\fg)
 
-      Protected tx.d = #PadL + gs + #GlyphGap
       If labelText <> ""
-        If BadgeFont : VectorFont(FontID(BadgeFont), FontSize) : EndIf
-        MovePathCursor(tx, (h - VectorTextHeight("Ag")) / 2)
-        VectorSourceColor(*c\fg)
+        If BadgeFont : VectorFont(FontID(BadgeFont), L\fontSize) : EndIf
+        MovePathCursor(px + gs + #GlyphGap, (h - VectorTextHeight("Ag")) / 2)
+        VectorSourceColor(L\fg)
         DrawVectorText(labelText)
-        tx + labelW + #HintGap
       EndIf
       If hintW > 0
         If BadgeFont : VectorFont(FontID(BadgeFont), HintFontSize()) : EndIf
-        MovePathCursor(tx, (h - VectorTextHeight("Ag")) / 2)
-        VectorSourceColor(*c\hintCol)
-        DrawVectorText(*c\hint)
+        MovePathCursor(w - px - hintW, (h - VectorTextHeight("Ag")) / 2)
+        VectorSourceColor(L\hintCol)
+        DrawVectorText(hint)
       EndIf
-    EndProcedure
-
-    Procedure.i ChipWidth(labelW.d, hintW.d)
-      Protected w.i = #PadL + Round(GlyphSize, #PB_Round_Up) + #GlyphGap
-      If labelW > 0 : w + Round(labelW, #PB_Round_Up) : EndIf
-      If hintW > 0 : w + #HintGap + Round(hintW, #PB_Round_Up) : EndIf
-      w + #PadR
-      If w < #MinWidth : w = #MinWidth : EndIf
-      ProcedureReturn w
     EndProcedure
 
     Procedure InitPlatform()
@@ -517,7 +592,7 @@ Module DragBadge
         Protected exStyle = GetWindowLongPtr_(hwnd, #GWL_EXSTYLE)
         SetWindowLongPtr_(hwnd, #GWL_EXSTYLE, exStyle | #WS_EX_LAYERED | #WS_EX_TRANSPARENT | #WS_EX_NOACTIVATE | #WS_EX_TOOLWINDOW)
       CompilerElse
-        BadgeCanvas = CanvasGadget(#PB_Any, 0, 0, 220, #MinBadgeH)
+        BadgeCanvas = CanvasGadget(#PB_Any, 0, 0, 220, 30)
       CompilerEndIf
       EnsureFont()
     EndProcedure
@@ -546,12 +621,11 @@ Module DragBadge
 
     Procedure Draw()
       If Not BadgeWindow : ProcedureReturn : EndIf
-      Protected c.StyleColors
-      StyleOf(CurStyle, @c)
+      Protected hint.s = HintOf(CurStyle)
       EnsureFont()
-      MetricsDirty = #False
+      LookDirty = #False
       Protected labelW.Double, hintW.Double, labelText.String, w.i
-      Protected h.i = BadgeHeight()
+      Protected h.i = L\height
 
       CompilerIf #PB_Compiler_OS = #PB_OS_Windows
         Protected s.d = DesktopResolutionX()
@@ -560,11 +634,11 @@ Module DragBadge
         Protected scratch.i = CreateImage(#PB_Any, 4, 4, 32, #PB_Image_Transparent)
         If Not scratch : ProcedureReturn : EndIf
         If StartVectorDrawing(ImageVectorOutput(scratch))
-          MeasureText(@labelW, @hintW, @labelText, c\hint)
+          MeasureText(@labelW, @hintW, @labelText, hint)
           StopVectorDrawing()
         EndIf
         FreeImage(scratch)
-        w = ChipWidth(labelW\d, hintW\d)
+        w = BadgeWidth(labelW\d, hintW\d)
         CurW = w : CurH = h
 
         Protected pw.i = Round(w * s, #PB_Round_Up), ph.i = Round(h * s, #PB_Round_Up)
@@ -572,7 +646,7 @@ Module DragBadge
         If Not img : ProcedureReturn : EndIf
         If StartVectorDrawing(ImageVectorOutput(img))
           ScaleCoordinates(s, s)
-          DrawChip(w, h, labelText\s, labelW\d, hintW\d, @c, #True)
+          DrawChip(w, h, labelText\s, labelW\d, hint, hintW\d, #True)
           StopVectorDrawing()
         EndIf
         Premultiply(img)
@@ -593,10 +667,10 @@ Module DragBadge
         FreeImage(img)
       CompilerElse
         If StartVectorDrawing(CanvasVectorOutput(BadgeCanvas))
-          MeasureText(@labelW, @hintW, @labelText, c\hint)
+          MeasureText(@labelW, @hintW, @labelText, hint)
           StopVectorDrawing()
         EndIf
-        w = ChipWidth(labelW\d, hintW\d)
+        w = BadgeWidth(labelW\d, hintW\d)
         If w <> CurW Or h <> CurH
           CurW = w : CurH = h
           ResizeWindow(BadgeWindow, #PB_Ignore, #PB_Ignore, w, h)
@@ -608,7 +682,7 @@ Module DragBadge
           Protected k.d = VectorOutputWidth() / w
           If k <= 0 : k = 1.0 : EndIf
           ScaleCoordinates(k, k)
-          DrawChip(w, h, labelText\s, labelW\d, hintW\d, @c, #False)
+          DrawChip(w, h, labelText\s, labelW\d, hint, hintW\d, #False)
           StopVectorDrawing()
         EndIf
       CompilerEndIf
@@ -618,9 +692,10 @@ Module DragBadge
   ; --------------------------------------------------------------- shared --
   Procedure Init()
     If BadgeWindow : ProcedureReturn : EndIf
+    ResolveLook(0)
     ; Invisible until the first Show(); parked far off-screen so the initial
     ; reveal never flashes at a stale position.
-    BadgeWindow = OpenWindow(#PB_Any, -10000, -10000, 220, #MinBadgeH, "",
+    BadgeWindow = OpenWindow(#PB_Any, -10000, -10000, 220, 30, "",
                              #PB_Window_BorderLess | #PB_Window_Invisible)
     If Not BadgeWindow
       BadgeWindow = 0
@@ -649,7 +724,7 @@ Module DragBadge
 
   Procedure Show(icon.s, label.s, style.i, x.i, y.i)
     If Not BadgeWindow : ProcedureReturn : EndIf
-    If icon <> CurIcon Or label <> CurLabel Or style <> CurStyle Or MetricsDirty Or Not Visible
+    If icon <> CurIcon Or label <> CurLabel Or style <> CurStyle Or LookDirty Or Not Visible
       CurIcon = icon
       CurLabel = label
       CurStyle = style

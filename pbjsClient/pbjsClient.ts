@@ -818,14 +818,26 @@ export interface DragBadgeSpec {
   icon?: string;
   /** One-line label next to the icon (the dragged item's display name). */
   label?: string;
-  /**
-   * The size the page draws the dragged item at, in CSS px, so the badge
-   * matches it: the label's font size and CSS weight (100–900), the icon's
-   * size. Each optional; the host's defaults are 12, 500 and 16.
-   */
+  // How the page draws the dragged item, so the badge looks like it. Sizes
+  // in CSS px, colours `#rrggbb` / `#rrggbbaa`; each optional, the host keeps
+  // a default for any it does not get (a dark 30px chip).
+  /** The label's font size and CSS weight (100–900), the icon's size. */
   fontSize?: number;
   fontWeight?: number;
   iconSize?: number;
+  /** The item's box: height, width (the badge widens only for its hint),
+   *  horizontal padding, corner radius. */
+  height?: number;
+  width?: number;
+  paddingX?: number;
+  radius?: number;
+  /** The surface under the item; a selected item's tint over it (an inset
+   *  pill); the label and icon colour; the hint's; the outline's. */
+  background?: string;
+  selectedBackground?: string;
+  color?: string;
+  hintColor?: string;
+  borderColor?: string;
 }
 
 export interface DragStartSpec {

@@ -863,7 +863,7 @@
             .catch(reject);
         });
       },
-      // spec: {type, payloadJson, badge:{icon,label,fontSize,fontWeight,iconSize}}
+      // spec: {type, payloadJson, badge:{icon, label, …look}} (DragBadgeSpec)
       // — payload pre-stringified
       // by the caller so the native side never has to re-serialize a subtree.
       dndStart: function (spec) {
