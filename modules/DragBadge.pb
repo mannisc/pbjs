@@ -14,11 +14,12 @@
 ; font and icon size — CSS px and "#rrggbbaa" colours. SetAppearance() takes
 ; them, in the host's logical units (CSS px = points on macOS, DIPs on a
 ; DPI-aware Windows host); whatever is missing keeps a default (a dark chip).
-; Drawn: a rounded box in the surface colour with a 1px border, the selected
-; tint as an inset pill (the page tab's own pill: 2px in from the sides, 4px
-; from top and bottom), lucide's `square-terminal` glyph (the icon the page's
-; tab shows, from its own 24×24 geometry, stroke 2), the label, and the hint.
-; The page tab's bottom border and selection marker are not drawn.
+; Drawn: a rounded box in the background colour with a 1px border (Vynce
+; sends its tab's pill: the pill's box, its colour as seen over the bar, a
+; transparent border), an optional inset tint (selectedBackground: 2px in
+; from the sides, 4px from top and bottom), lucide's `square-terminal` glyph
+; (from its own 24×24 geometry, stroke 2), the label, and the hint. A known
+; width is kept exactly: the label is truncated to leave the hint room.
 ;
 ; Styles — what the badge promises will happen on release (only the hint):
 ;   #Style_NewWindow — anywhere but a drop zone (the desktop, a foreign app,
@@ -193,19 +194,22 @@ Module DragBadge
     ProcedureReturn "New Window"
   EndProcedure
 
-  ; Room for the label: the item's own label area when its width is known,
-  ; else a fixed cap.
-  Procedure.i LabelMax()
+  ; Room for the label: the item's own label area when its width is known
+  ; (less the hint's, which shares it), else a fixed cap.
+  Procedure.i LabelMax(hintW.d)
     If L\width > 0
       Protected room.i = L\width - 2 * L\padX - Round(L\glyph, #PB_Round_Up) - #GlyphGap
+      If hintW > 0 : room - #HintGap - Round(hintW, #PB_Round_Up) : EndIf
       If room < 24 : room = 24 : EndIf
       ProcedureReturn room
     EndIf
     ProcedureReturn #DefMaxLabelWidth
   EndProcedure
 
-  ; Badge width: the item's own width, wider only when label + hint need it.
+  ; Badge width: exactly the item's own width when it is known (the label
+  ; gives way to the hint), else what the content needs.
   Procedure.i BadgeWidth(labelW.d, hintW.d)
+    If L\width > 0 : ProcedureReturn L\width : EndIf
     Protected w.i = Round(2 * L\padX, #PB_Round_Up) + Round(L\glyph, #PB_Round_Up) + #GlyphGap
     If labelW > 0 : w + Round(labelW, #PB_Round_Up) : EndIf
     If hintW > 0 : w + #HintGap + Round(hintW, #PB_Round_Up) : EndIf
@@ -402,16 +406,16 @@ Module DragBadge
       EndIf
 
       Protected labelW.i = 0, hintW.i = 0
-      If LabelField
-        labelW = FittingWidth(LabelField, CurLabel)
-        If labelW > LabelMax() : labelW = LabelMax() : EndIf
-        If CurLabel = "" : labelW = 0 : EndIf
-        CocoaMessage(0, LabelField, "setTextColor:", NSColorOf(L\fg))
-      EndIf
       If HintField
         If hint <> "" : hintW = FittingWidth(HintField, hint) : EndIf
         CocoaMessage(0, HintField, "setHidden:", Bool(hint = ""))
         CocoaMessage(0, HintField, "setTextColor:", NSColorOf(L\hintCol))
+      EndIf
+      If LabelField
+        labelW = FittingWidth(LabelField, CurLabel)
+        If labelW > LabelMax(hintW) : labelW = LabelMax(hintW) : EndIf
+        If CurLabel = "" : labelW = 0 : EndIf
+        CocoaMessage(0, LabelField, "setTextColor:", NSColorOf(L\fg))
       EndIf
 
       Protected w.i = BadgeWidth(labelW, hintW)
@@ -538,13 +542,13 @@ Module DragBadge
 
     ; Label and hint widths for the current text, in logical units.
     Procedure MeasureText(*labelW.Double, *hintW.Double, *labelText.String, hint.s)
-      If BadgeFont : VectorFont(FontID(BadgeFont), L\fontSize) : EndIf
-      *labelText\s = FitLabel(CurLabel, LabelMax(), *labelW)
       *hintW\d = 0
       If hint <> ""
         If BadgeFont : VectorFont(FontID(BadgeFont), HintFontSize()) : EndIf
         *hintW\d = VectorTextWidth(hint)
       EndIf
+      If BadgeFont : VectorFont(FontID(BadgeFont), L\fontSize) : EndIf
+      *labelText\s = FitLabel(CurLabel, LabelMax(*hintW\d), *labelW)
     EndProcedure
 
     ; The chip in LOGICAL units; the caller has scaled the coordinates to the
