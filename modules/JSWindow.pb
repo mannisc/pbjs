@@ -49,6 +49,7 @@ DeclareModule JSWindow
     #Event_Show_WebView
     #Event_Force_Content_Visible
     #Event_Close_Watchdog
+    #Event_WebView_Settle
   EndEnumeration
   Enumeration #PB_Event_FirstCustomValue
     #JSWindow_Behaviour_HideWindow
@@ -211,6 +212,11 @@ DeclareModule JSWindow
     LastScaleW.i
     LastScaleH.i
     LastScaleMax.b
+
+    ; The webview gadget's own size, which is NOT the window's: see
+    ; CoverWebViewSize. 0 until CreateJSWindow sizes the gadget.
+    WebViewW.i
+    WebViewH.i
 
     ; OPT-IN real origin for this window's document ("" = off, the default).
     ;
@@ -940,8 +946,8 @@ Module JSWindow
   EndProcedure
 
   ; JS → PB: the REAL window size, which the page cannot get for itself.
-  ; The WebViewGadget is created at MaxDesktopWidth x MaxDesktopHeight and merely
-  ; clipped by the window, so window.innerWidth/innerHeight are the desktop size,
+  ; The WebViewGadget is larger than the window and merely clipped by it
+  ; (CoverWebViewSize), so window.innerWidth/innerHeight are the gadget's size,
   ; not the window size (e.g. 1512x982 reported inside an 1291x850 window).
   ; Anything anchored right or bottom — the Windows/Linux button cluster — must
   ; be positioned from these numbers instead of CSS. Pulled by the page on mount;
@@ -1186,10 +1192,127 @@ Module JSWindow
 
 
 
+  ; ---------------------------------------------------------------------------
+  ;- The webview's size: oversized, and grown when the window outgrows it
+  ; ---------------------------------------------------------------------------
+  ; A webview resized in step with its window shows, for a frame or so per step
+  ; of a live resize, area the page has not painted yet: the flicker. So the
+  ; gadget is made BIGGER than the window and the window clips it; a resize then
+  ; only uncovers page that is already painted. The page never learns the
+  ; gadget's size — it lays itself out from pbjsUpdateScale's window size — so
+  ; the part outside the window is never seen.
+  ;
+  ; "Bigger" used to mean the largest display, once, at creation. A window can
+  ; outgrow that: moved to the right edge and stretched to the left, spread
+  ; over two displays, or opened at a saved size from a bigger display. Past
+  ; the gadget's edge the window then showed a bare stripe. So the rule is now:
+  ;
+  ;   per dimension, the largest display; or, for a window larger than that,
+  ;   the window plus #PBJS_WebViewHeadroom
+  ;
+  ; and EnsureWebViewCovers applies it on every resize step, but only to GROW,
+  ; never to shrink: growing past the window again changes only area outside
+  ; it, and the headroom means a long drag grows the gadget once per few
+  ; hundred units, not once per frame. Shrinking back waits until the window
+  ; has held still for #PBJS_WebViewSettleMs (#Event_WebView_Settle), so a
+  ; window back within the display gives the extra memory back without a
+  ; resize ever happening under a drag. Delayed events are served by the
+  ; ordinary event loop, which is suspended during a Windows modal size loop
+  ; and a macOS live resize — so the settle cannot fire mid-drag there anyway.
+  ;
+  ; Units: everything here is in the window's own units (WindowWidth,
+  ; ResizeGadget). MaxDesktopWidth/Height are ExamineDesktops values, which on
+  ; a scaled Windows display are larger than those units — that only makes the
+  ; floor more generous, never too small.
+  #PBJS_WebViewHeadroom = 400
+  #PBJS_WebViewSettleMs = 400
+
+  Procedure.i CoverWebViewSize(windowSize.i, desktopSize.i)
+    If windowSize <= desktopSize
+      ProcedureReturn desktopSize
+    EndIf
+    ProcedureReturn windowSize + #PBJS_WebViewHeadroom
+  EndProcedure
+
+  ; Resize the gadget to exactly (targetW, targetH), if that is a change.
+  ; Returns #True when it resized. Only w/h: x/y carry state elsewhere (spares
+  ; are parked off-screen until #Event_Content_Ready brings them to 0,0).
+  Procedure.b SetWebViewSize(*JSWindow.JSWindow, targetW.i, targetH.i)
+    If *JSWindow\Headless Or Not IsGadget(*JSWindow\WebViewGadget)
+      ProcedureReturn #False
+    EndIf
+    If targetW <= 0 Or targetH <= 0
+      ProcedureReturn #False
+    EndIf
+    If targetW = *JSWindow\WebViewW And targetH = *JSWindow\WebViewH
+      ProcedureReturn #False
+    EndIf
+    ResizeGadget(*JSWindow\WebViewGadget, #PB_Ignore, #PB_Ignore, targetW, targetH)
+    *JSWindow\WebViewW = targetW
+    *JSWindow\WebViewH = targetH
+    ProcedureReturn #True
+  EndProcedure
+
+  ; Every resize step: grow the gadget if the window has outgrown it, and
+  ; (re)arm the settle check while the gadget is bigger than the rule needs.
+  Procedure EnsureWebViewCovers(*JSWindow.JSWindow, width.i, height.i)
+    If *JSWindow\Headless Or Not IsGadget(*JSWindow\WebViewGadget)
+      ProcedureReturn
+    EndIf
+    If width <= 0 Or height <= 0
+      ProcedureReturn
+    EndIf
+
+    Protected newW.i = *JSWindow\WebViewW
+    Protected newH.i = *JSWindow\WebViewH
+    If width > newW
+      newW = CoverWebViewSize(width, MaxDesktopWidth)
+    EndIf
+    If height > newH
+      newH = CoverWebViewSize(height, MaxDesktopHeight)
+    EndIf
+    If SetWebViewSize(*JSWindow, newW, newH)
+      Debug "[JSWindow] " + *JSWindow\Name + ": window " + Str(width) + "x" + Str(height) +
+            " outgrew its webview — grown to " + Str(newW) + "x" + Str(newH)
+    EndIf
+
+    ; Larger than the rule asks for → shrink once the window holds still.
+    ; Re-armed on every step, so it fires SettleMs after the LAST one.
+    If *JSWindow\WebViewW > CoverWebViewSize(width, MaxDesktopWidth) Or
+       *JSWindow\WebViewH > CoverWebViewSize(height, MaxDesktopHeight)
+      CancelDelayedEvent(*JSWindow\Window, #Event_WebView_Settle)
+      PostEventAfterDelay(*JSWindow\Window, #PBJS_WebViewSettleMs, #Event_WebView_Settle)
+    EndIf
+  EndProcedure
+
+  ; The window has held still: size the gadget to exactly what the rule says,
+  ; which here can only be smaller (EnsureWebViewCovers already grew it).
+  ; Also the response to the displays changing (HandleMaxDesktopSizeChanged),
+  ; where it can go either way.
+  Procedure SettleWebViewSize(*JSWindow.JSWindow)
+    If *JSWindow\Headless Or Not IsWindow(*JSWindow\Window)
+      ProcedureReturn
+    EndIf
+    Protected width.i = WindowWidth(*JSWindow\Window)
+    Protected height.i = WindowHeight(*JSWindow\Window)
+    If width <= 0 Or height <= 0
+      ProcedureReturn
+    EndIf
+    Protected newW.i = CoverWebViewSize(width, MaxDesktopWidth)
+    Protected newH.i = CoverWebViewSize(height, MaxDesktopHeight)
+    If SetWebViewSize(*JSWindow, newW, newH)
+      Debug "[JSWindow] " + *JSWindow\Name + ": webview settled at " + Str(newW) + "x" + Str(newH)
+    EndIf
+  EndProcedure
+
   ; force: re-send even if the payload is unchanged. Only the monitor-topology
   ; response needs it — there the gadget's backing size changed while the
   ; window's dimensions did not, so the page must be told again.
   Procedure UpdateWebViewScale(*JSWindow.JSWindow, width, height, force.b = #False)
+
+    ; Before the dedupe: the gadget must cover the window even when the
+    ; payload to the page is a repeat.
+    EnsureWebViewCovers(*JSWindow, width, height)
 
     ; Third argument is the maximized flag, so a page-drawn maximize/restore
     ; button can flip its icon without polling. Extra arg is ignored by any
@@ -1274,26 +1397,18 @@ Module JSWindow
   EndProcedure
 
   ; ---------------------------------------------------------------------------
-  ;- Monitor topology changed (the desktop bounding box grew)
+  ;- Monitor topology changed (the largest display grew or shrank)
   ; ---------------------------------------------------------------------------
-  ; Every webview gadget is created ONCE at the startup desktop maximum
-  ; (CreateJSWindow: WebViewGadget(..., MaxDesktopWidth, MaxDesktopHeight)) and
-  ; is then only ever repositioned, never resized — the oversize-and-clip trick
-  ; that keeps live resizing smooth. Attach a bigger display and that ceiling is
-  ; suddenly too low: a window can now grow past its own webview, so a maximized
-  ; window paints the page over part of its surface and leaves a bare stripe
-  ; down the right and bottom edges.
+  ; The floor of the webview's size is the largest display (CoverWebViewSize).
+  ; Attach a bigger display and that floor is suddenly too low; detach one and
+  ; it is higher than it needs to be. Every gadget is re-sized by the same rule
+  ; a resize uses, so a window that is itself larger than the new largest
+  ; display keeps a gadget that covers it.
   ;
-  ; WindowManager already detected this and called into a per-window callback
-  ; field that nothing ever assigned. This is the consumer that was missing.
   ; Registered from CreateJSWindow (WindowManager is included first, so it
   ; cannot reach into this module by itself).
-  ;
-  ; Only w/h are touched: x/y carry real state elsewhere (spares are parked far
-  ; off-screen before content is ready, and #Event_Content_Ready brings them
-  ; back to 0,0), so #PB_Ignore both.
   Procedure HandleMaxDesktopSizeChanged(width, height)
-    Debug "[JSWindow] desktop grew to " + Str(width) + "x" + Str(height) + " — resizing webviews"
+    Debug "[JSWindow] largest display now " + Str(width) + "x" + Str(height) + " — resizing webviews"
     If width <= 0 Or height <= 0
       ProcedureReturn
     EndIf
@@ -1303,7 +1418,10 @@ Module JSWindow
       If JSWindows()\Headless : Continue : EndIf          ; browser tab owns its own viewport
       If Not IsGadget(JSWindows()\WebViewGadget) : Continue : EndIf
 
-      ResizeGadget(JSWindows()\WebViewGadget, #PB_Ignore, #PB_Ignore, width, height)
+      ; The same rule as a resize, so a window larger than the new largest
+      ; display keeps a webview that covers it (a display unplugged used to
+      ; shrink every gadget to the display, under a window still bigger).
+      SettleWebViewSize(@JSWindows())
 
       ; The page sizes itself off pbjsUpdateScale, not off the gadget, so the
       ; CSS variables have to be re-sent or the layout keeps the old ceiling.
@@ -1426,7 +1544,7 @@ Module JSWindow
     ; exactly where it was in the window's own pixels (CGWindowListCreateImage,
     ; macOS 26.5), and borderType, borderWidth and borderColor do no better.
     ;
-    ; The box is MaxDesktopWidth x MaxDesktopHeight from the window's top-left
+    ; The box is larger than the window (CoverWebViewSize), from its top-left
     ; corner and the content view reaches over the titlebar, so the line runs
     ; along the window's top and left edges. The page is painted over it, so it
     ; shows whenever the webview is transparent and the page is not there:
@@ -2109,9 +2227,9 @@ Module JSWindow
         ; full native binding set. #PBJS_EnableDevTools (pbjsConfig.pb) follows
         ; dev mode unless the host opts a release build in deliberately.
         CompilerIf #PBJS_EnableDevTools
-          webViewGadget = WebViewGadget(#PB_Any, 0, 0, MaxDesktopWidth, MaxDesktopHeight, #PB_WebView_Debug)
+          webViewGadget = WebViewGadget(#PB_Any, 0, 0, CoverWebViewSize(w, MaxDesktopWidth), CoverWebViewSize(h, MaxDesktopHeight), #PB_WebView_Debug)
         CompilerElse
-          webViewGadget = WebViewGadget(#PB_Any, 0, 0, MaxDesktopWidth, MaxDesktopHeight)
+          webViewGadget = WebViewGadget(#PB_Any, 0, 0, CoverWebViewSize(w, MaxDesktopWidth), CoverWebViewSize(h, MaxDesktopHeight))
         CompilerEndIf
         sink = webViewGadget
       EndIf
@@ -2262,6 +2380,10 @@ Module JSWindow
       *JSWindow\ResizeProc = *ResizeCallback
       *JSWindow\CloseBehaviour = CloseBehaviour
       *JSWindow\WebViewGadget = webViewGadget
+      If webViewGadget
+        *JSWindow\WebViewW = GadgetWidth(webViewGadget)
+        *JSWindow\WebViewH = GadgetHeight(webViewGadget)
+      EndIf
       *JSWindow\Sink = sink
       *JSWindow\Headless = webWindow
 
@@ -3886,6 +4008,11 @@ Module JSWindow
             If Not *JSWindow\Ready
               PostEvent(#CustomWindowEvent, *Window\Window, 0, #Event_Content_Ready)
             EndIf
+
+          Case #Event_WebView_Settle
+            ; The window held still long enough (EnsureWebViewCovers armed
+            ; this): give back what a grown webview no longer needs.
+            SettleWebViewSize(*JSWindow)
 
           Case #Event_Close_Watchdog
             ; A close check went unanswered. Acts on the global close scope,
