@@ -81,13 +81,13 @@ declare global {
       dndStart?: (spec: {
         type: string;
         payloadJson: string;
-        badge?: { icon?: string; label?: string };
+        badge?: { icon?: string; label?: string; fontSize?: number; fontWeight?: number; iconSize?: number };
       }) => Promise<{ sessionId?: string; error?: string }>;
       dndDrop?: (sessionId: string) => Promise<{ error?: string } | null>;
       dndCancel?: (sessionId: string) => Promise<PbjsNativeReply>;
       dndUpdateBadge?: (
         sessionId: string,
-        badge: { icon?: string; label?: string },
+        badge: { icon?: string; label?: string; fontSize?: number; fontWeight?: number; iconSize?: number },
       ) => Promise<PbjsNativeReply>;
       dndSetZoneActive?: (
         sessionId: string,

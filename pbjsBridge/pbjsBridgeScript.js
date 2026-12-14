@@ -863,7 +863,8 @@
             .catch(reject);
         });
       },
-      // spec: {type, payloadJson, badge:{icon,label}} — payload pre-stringified
+      // spec: {type, payloadJson, badge:{icon,label,fontSize,fontWeight,iconSize}}
+      // — payload pre-stringified
       // by the caller so the native side never has to re-serialize a subtree.
       dndStart: function (spec) {
         return this._dndCall("pbjsNativeDndStart", [
