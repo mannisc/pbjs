@@ -77,6 +77,11 @@ Module DndService
     PayloadJson.s      ; pre-stringified by the JS wrapper; embedded verbatim
     BadgeIcon.s
     BadgeLabel.s
+    ; The dragged item's own metrics, in CSS px (0 = the badge's default), so
+    ; the badge's text and icon are the size the page draws them at.
+    BadgeFontSize.d
+    BadgeFontWeight.i
+    BadgeIconSize.d
     BadgeDirty.i
     Over.i
     TargetWindow.s
@@ -97,6 +102,12 @@ Module DndService
     LastSentX.i
     LastSentY.i
     LastStyle.i
+    ; Where the cursor was when the source asked for the drop. Every result
+    ; that is not an accept carries it (screenX/screenY): the source decides
+    ; what a release there means (a new window at that point, for a tab).
+    HasDropPoint.i
+    DropX.i
+    DropY.i
   EndStructure
   Global S.DndState
 
@@ -160,18 +171,37 @@ Module DndService
     ProcedureReturn #False
   EndProcedure
 
+  ; Reads a badge spec object ({icon, label, fontSize, fontWeight, iconSize};
+  ; every member optional) into the session. Only members present change.
+  Procedure ReadBadgeSpec(b)
+    If b = 0 Or JSONType(b) <> #PB_JSON_Object : ProcedureReturn : EndIf
+    Protected m
+    m = GetJSONMember(b, "icon")
+    If m And JSONType(m) = #PB_JSON_String : S\BadgeIcon = GetJSONString(m) : EndIf
+    m = GetJSONMember(b, "label")
+    If m And JSONType(m) = #PB_JSON_String : S\BadgeLabel = GetJSONString(m) : EndIf
+    m = GetJSONMember(b, "fontSize")
+    If m And JSONType(m) = #PB_JSON_Number : S\BadgeFontSize = GetJSONDouble(m) : EndIf
+    m = GetJSONMember(b, "fontWeight")
+    If m And JSONType(m) = #PB_JSON_Number : S\BadgeFontWeight = GetJSONInteger(m) : EndIf
+    m = GetJSONMember(b, "iconSize")
+    If m And JSONType(m) = #PB_JSON_Number : S\BadgeIconSize = GetJSONDouble(m) : EndIf
+  EndProcedure
+
   ; Reset the session slot to idle. State-only — badge/visual cleanup is the
   ; tick's job (it hides the badge whenever the state is idle).
   Procedure ResetState()
     S\State = #S_Idle
     S\Id = "" : S\Source = "" : S\Type = "" : S\PayloadJson = ""
     S\BadgeIcon = "" : S\BadgeLabel = "" : S\BadgeDirty = #False
+    S\BadgeFontSize = 0 : S\BadgeFontWeight = 0 : S\BadgeIconSize = 0
     S\Over = #Over_None : S\TargetWindow = "" : S\ZoneActive = #False
     S\ButtonUpTicks = 0 : S\DropTicks = 0
     S\DropRequested = #False : S\DropRequestId = 0 : S\CancelRequested = #False
     S\ResolvedJson = "" : S\ResolvedAccepted = #False
     S\HasSentOver = #False : S\LastSentX = -100000 : S\LastSentY = -100000
     S\LastStyle = -1
+    S\HasDropPoint = #False : S\DropX = 0 : S\DropY = 0
   EndProcedure
 
   Procedure.s StateJson()
@@ -271,6 +301,11 @@ Module DndService
     EndProcedure
 
     Procedure Resolve(resultJson.s, accepted.i = #False)
+      ; A refusal carries the drop point (once known) unless it has one.
+      If Not accepted And S\HasDropPoint And Not FindString(resultJson, ~"\"screenX\"") And Right(resultJson, 1) = "}"
+        resultJson = Left(resultJson, Len(resultJson) - 1) +
+                     ~",\"screenX\":" + Str(S\DropX) + ~",\"screenY\":" + Str(S\DropY) + "}"
+      EndIf
       S\ResolvedJson = resultJson
       S\ResolvedAccepted = accepted
       S\State = #S_DropResolved
@@ -320,29 +355,24 @@ Module DndService
       ResetState()
     EndProcedure
 
+    ; The badge is the drag image for the whole session — over the source
+    ; window, a target and the desktop alike — so the drag never changes look
+    ; at a window edge. Only its style says what a release here would do: the
+    ; tab moves into an accepting drop zone; anywhere else the source opens a
+    ; new window at the drop point (it gets screenX/screenY with every
+    ; refusal, see Resolve).
     Procedure UpdateBadgeVisual(mx.i, my.i)
-      Protected wantVisible.i = #False
       Protected style.i = DragBadge::#Style_NewWindow
-      Select S\Over
-        Case #Over_None
-          wantVisible = #True
-          style = DragBadge::#Style_NewWindow
-        Case #Over_Target
-          If Not S\ZoneActive
-            wantVisible = #True
-            style = DragBadge::#Style_Revert
-          EndIf
-      EndSelect
-      If wantVisible
-        If Not DragBadge::IsVisible() Or style <> S\LastStyle Or S\BadgeDirty
-          DragBadge::Show(S\BadgeIcon, S\BadgeLabel, style, mx, my)
-          S\LastStyle = style
-          S\BadgeDirty = #False
-        Else
-          DragBadge::Move(mx, my)
-        EndIf
+      If S\Over = #Over_Target And S\ZoneActive
+        style = DragBadge::#Style_Move
+      EndIf
+      If Not DragBadge::IsVisible() Or style <> S\LastStyle Or S\BadgeDirty
+        DragBadge::SetMetrics(S\BadgeFontSize, S\BadgeFontWeight, S\BadgeIconSize)
+        DragBadge::Show(S\BadgeIcon, S\BadgeLabel, style, mx, my)
+        S\LastStyle = style
+        S\BadgeDirty = #False
       Else
-        DragBadge::Hide()
+        DragBadge::Move(mx, my)
       EndIf
     EndProcedure
 
@@ -440,6 +470,7 @@ Module DndService
       ; 3. Drop requested by the source?
       If S\DropRequested
         S\DropRequested = #False
+        S\HasDropPoint = #True : S\DropX = mx : S\DropY = my
         Select S\Over
           Case #Over_Target
             Protected *tjs.JSWindow = JSWinByName(S\TargetWindow)
@@ -637,7 +668,7 @@ Module DndService
       ProcedureReturn UTF8(~"{\"error\":\"dnd unavailable in web mode\"}")
     EndIf
 
-    Protected type.s = "", payloadJson.s = "{}", icon.s = "terminal", label.s = ""
+    Protected type.s = "", payloadJson.s = "{}"
     Protected json = ParseJSON(#PB_Any, spec)
     If json = 0
       ProcedureReturn UTF8(~"{\"error\":\"bad spec\"}")
@@ -646,14 +677,9 @@ Module DndService
     If JSONType(v) = #PB_JSON_Object
       If GetJSONMember(v, "type") : type = GetJSONString(GetJSONMember(v, "type")) : EndIf
       If GetJSONMember(v, "payloadJson") : payloadJson = GetJSONString(GetJSONMember(v, "payloadJson")) : EndIf
-      Protected b = GetJSONMember(v, "badge")
-      If b And JSONType(b) = #PB_JSON_Object
-        If GetJSONMember(b, "icon") : icon = GetJSONString(GetJSONMember(b, "icon")) : EndIf
-        If GetJSONMember(b, "label") : label = GetJSONString(GetJSONMember(b, "label")) : EndIf
-      EndIf
     EndIf
-    FreeJSON(json)
     If type = ""
+      FreeJSON(json)
       ProcedureReturn UTF8(~"{\"error\":\"missing type\"}")
     EndIf
     If Trim(payloadJson) = "" : payloadJson = "{}" : EndIf
@@ -676,11 +702,15 @@ Module DndService
     S\Source = win
     S\Type = type
     S\PayloadJson = payloadJson
-    S\BadgeIcon = icon
-    S\BadgeLabel = label
+    S\BadgeIcon = "terminal" : S\BadgeLabel = ""
+    S\BadgeFontSize = 0 : S\BadgeFontWeight = 0 : S\BadgeIconSize = 0
+    If JSONType(v) = #PB_JSON_Object
+      ReadBadgeSpec(GetJSONMember(v, "badge"))
+    EndIf
+    FreeJSON(json)
     ; The drag starts inside the source window; the first tick reclassifies.
     S\Over = #Over_Source
-    DLog("[start] " + S\Id + " type=" + type + " label=" + label)
+    DLog("[start] " + S\Id + " type=" + type + " label=" + S\BadgeLabel)
     ProcedureReturn UTF8(~"{\"sessionId\":\"" + JsonStr(S\Id) + ~"\"}")
   EndProcedure
 
@@ -716,8 +746,7 @@ Module DndService
         If json
           Protected v = JSONValue(json)
           If JSONType(v) = #PB_JSON_Object
-            If GetJSONMember(v, "icon") : S\BadgeIcon = GetJSONString(GetJSONMember(v, "icon")) : EndIf
-            If GetJSONMember(v, "label") : S\BadgeLabel = GetJSONString(GetJSONMember(v, "label")) : EndIf
+            ReadBadgeSpec(v)
             S\BadgeDirty = #True
           EndIf
           FreeJSON(json)

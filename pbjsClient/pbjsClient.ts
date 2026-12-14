@@ -818,6 +818,14 @@ export interface DragBadgeSpec {
   icon?: string;
   /** One-line label next to the icon (the dragged item's display name). */
   label?: string;
+  /**
+   * The size the page draws the dragged item at, in CSS px, so the badge
+   * matches it: the label's font size and CSS weight (100–900), the icon's
+   * size. Each optional; the host's defaults are 12, 500 and 16.
+   */
+  fontSize?: number;
+  fontWeight?: number;
+  iconSize?: number;
 }
 
 export interface DragStartSpec {
@@ -848,7 +856,10 @@ export interface DropResult {
   /** The target onDrop handler's return value (accepted drops only). */
   response?: unknown;
   reason?: DropReason;
-  /** Drop point in desktop coords (reason "no-target" only). */
+  /**
+   * Drop point in desktop coords: on every refusal (no-target, over-source,
+   * reverted, rejected, timeout); absent on accept and cancel.
+   */
   screenX?: number;
   screenY?: number;
 }
@@ -903,7 +914,7 @@ export interface DragSession {
   readonly id: string;
   /** Subscribe to over-state changes; returns an unsubscribe function. */
   onStateChange(cb: (s: DragOverState) => void): () => void;
-  /** Swap badge icon/label mid-drag. */
+  /** Swap badge icon/label (or its metrics) mid-drag. */
   updateBadge(patch: DragBadgeSpec): void;
   /**
    * Resolve the session at pointer-up. Routes by what the cursor is over:
@@ -930,8 +941,8 @@ export interface DragTargetRegistration {
 export interface DragTargetHandle {
   /**
    * Report whether the cursor is inside this target's drop zone. Drives the
-   * native badge: hidden while a zone is active (the target's own preview
-   * represents the drag), revert-styled otherwise.
+   * native badge's style: move-styled while a zone is active, new-window-
+   * styled otherwise. The badge stays visible either way — it is the drag image.
    */
   setZoneActive(active: boolean): void;
   unregister(): void;
